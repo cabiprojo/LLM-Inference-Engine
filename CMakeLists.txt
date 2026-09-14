@@ -16,7 +16,12 @@ add_compile_options(-march=native)
 find_package(Threads REQUIRED)
 
 add_library(ops STATIC
-    src/ops.cpp
+    src/ops/norm.cpp
+    src/ops/matmul.cpp
+    src/ops/linear.cpp
+    src/ops/attention.cpp
+    src/ops/transformer.cpp
+    src/ops/generate.cpp
     src/io/tensor_io.cpp
 )
 target_include_directories(ops PUBLIC src)
