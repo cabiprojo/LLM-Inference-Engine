@@ -1,8 +1,8 @@
 """
 Loads real GPT-2 small weights from HuggingFace, runs a hand-written forward
-pass (NOT model.forward()) so every intermediate step matches what you'll
-implement in C++, and dumps weights + per-block activation checkpoints to
-binary files the C++ side reads via src/io/tensor_io.h.
+pass so every intermediate step matches the C++ implementation, and dumps
+weights + per-block activation checkpoints to binary files the C++ side
+reads via src/io/tensor_io.h.
 
 Run from the python/ directory:
     python3 dump_reference.py
@@ -20,11 +20,8 @@ DATA_DIR.mkdir(exist_ok=True)
 
 MODEL_NAME = "gpt2"  # the 124M "small" checkpoint
 
-# Fixed, hardcoded token ids -- BPE tokenization is out of scope for phase 1
-# (correct forward pass only). These happen to be the GPT-2 tokenization of
-# "The cat sat on the mat", but all that matters is C++ and Python agree.
+# Fixed input token ids: the GPT-2 tokenization of "The cat sat on the mat"
 INPUT_IDS = [464, 3797, 3332, 319, 262, 2603]
-
 
 def save_tensors(path: Path, tensors: dict):
     """Binary format read by src/io/tensor_io.h:
