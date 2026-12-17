@@ -8,9 +8,9 @@
 
 namespace {
 
-// tokens that have already followed the most recent (ngram_size-1) tokens
-// before -- picking any of them again would recreate an n-gram already seen.
-// shared by pick_next_token() and sample_next_token()
+// tokens that would repeat an n-gram already in ids
+// (they followed the last ngram_size-1 tokens earlier on)
+// used by pick_next_token() and sample_next_token()
 std::unordered_set<int> banned_ngram_tokens(const std::vector<int>& ids, int ngram_size) {
     std::unordered_set<int> banned;
     int prefix_len = ngram_size - 1;
@@ -46,9 +46,8 @@ int sample_next_token(const float* logits, int vocab_size, const std::vector<int
                        int ngram_size, float temperature, int top_k, std::mt19937& rng) {
     std::unordered_set<int> banned = banned_ngram_tokens(ids, ngram_size);
 
-    // find the top_k highest-probability candidates (excluding banned ones)
-    // by repeatedly picking the best remaining -- top_k is small (tens), so
-    // this simple O(top_k * vocab_size) approach is plenty fast here
+    // collect the top_k highest-scoring tokens, skipping banned ones
+    // top_k is small, so repeatedly picking the best remaining is fast enough
     std::vector<int> candidates;
     std::vector<bool> taken(vocab_size, false);
     for (int k = 0; k < top_k; ++k) {
@@ -62,7 +61,7 @@ int sample_next_token(const float* logits, int vocab_size, const std::vector<int
         taken[best] = true;
     }
 
-    // softmax over just those candidates, scaled by temperature
+    // softmax over just those candidates (higher temperature = flatter, more random)
     float max_logit = logits[candidates[0]];
     for (int c : candidates) max_logit = std::max(max_logit, logits[c]);
 
@@ -73,7 +72,7 @@ int sample_next_token(const float* logits, int vocab_size, const std::vector<int
         sum += probs[i];
     }
 
-    // sample one candidate, weighted by its probability
+    // pick one candidate at random, weighted by its probability
     std::uniform_real_distribution<float> dist(0.0f, sum);
     float r = dist(rng);
     float cumulative = 0.0f;
@@ -91,10 +90,11 @@ std::vector<int> generate(const std::vector<int>& prompt_ids,
                            int no_repeat_ngram_size, float temperature, int top_k) {
     std::vector<int> ids = prompt_ids;
     const int vocab_size = weights.at("wte").shape[0];
-    std::vector<float> zero_bias(vocab_size, 0.0f);
+    std::vector<float> zero_bias(vocab_size, 0.0f);  // the logits projection has no bias
     std::random_device rd;
-    std::mt19937 rng(rd());  // seeded fresh each call -- different every run
+    std::mt19937 rng(rd());  // new seed each call, so sampling differs every run
 
+    // each step reruns the full forward pass over every token so far (no cache)
     for (int step = 0; step < num_new_tokens; ++step) {
         int seq_len = static_cast<int>(ids.size());
 
@@ -113,8 +113,8 @@ std::vector<int> generate(const std::vector<int>& prompt_ids,
                    weights.at("ln_f.bias").data.data(),
                    final_ln_out.data(), seq_len, n_embd, eps);
 
-        // only the last position's logits are needed to pick the next token,
-        // so linear() is called on just that one row instead of the whole sequence
+        // only the last token's logits are needed, so project just that row
+        // the token embedding matrix (wte) is reused as the output weights
         const float* last_row = final_ln_out.data() + (seq_len - 1) * n_embd;
         std::vector<float> logits(vocab_size);
         linear(last_row, weights.at("wte").data.data(), zero_bias.data(),
@@ -138,15 +138,15 @@ std::vector<int> generate_cached(const std::vector<int>& prompt_ids,
     if (num_new_tokens <= 0) return ids;
 
     const int vocab_size = weights.at("wte").shape[0];
-    std::vector<float> zero_bias(vocab_size, 0.0f);
+    std::vector<float> zero_bias(vocab_size, 0.0f);  // the logits projection has no bias
     const int prompt_len = static_cast<int>(prompt_ids.size());
-    std::vector<LayerKVCache> cache(n_layer);
+    std::vector<LayerKVCache> cache(n_layer);  // one KV-cache per layer
     std::random_device rd;
-    std::mt19937 rng(rd());  // seeded fresh each call -- different every run
+    std::mt19937 rng(rd());  // new seed each call, so sampling differs every run
 
-    // prefill: process the whole prompt in one pass, populating every layer's
-    // cache, then pick the first new token from the prompt's last position.
-    // use_threaded only matters here -- decode below is always a single row
+    // prefill: run the whole prompt once, filling every layer's cache,
+    // then pick the first new token from the last position
+    // use_threaded only matters here, since decode is a single row
     std::vector<float> x(prompt_len * n_embd);
     embed(ids.data(), weights.at("wte").data.data(), weights.at("wpe").data.data(),
           x.data(), prompt_len, n_embd);
@@ -170,10 +170,9 @@ std::vector<int> generate_cached(const std::vector<int>& prompt_ids,
         ? sample_next_token(logits.data(), vocab_size, ids, no_repeat_ngram_size, temperature, top_k, rng)
         : pick_next_token(logits.data(), vocab_size, ids, no_repeat_ngram_size));
 
-    // decode: one new token at a time, reusing the cache instead of recomputing
-    // the whole sequence -- this is the loop that's actually fast
+    // decode: one token at a time, reusing the cache instead of recomputing the sequence
     for (int step = 1; step < num_new_tokens; ++step) {
-        int position = static_cast<int>(ids.size()) - 1;  // this new token's absolute position
+        int position = static_cast<int>(ids.size()) - 1;  // position of the token just generated
         int token_id = ids.back();
 
         std::vector<float> x_new(n_embd);

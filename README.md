@@ -27,24 +27,41 @@ The forward pass and generation rows are the most representative. They were time
 
 **Comparison with PyTorch.** The same 20-token generation in PyTorch on CPU (`python/benchmark_pytorch.py`, single-threaded, same prompt) takes about 751 ms. This engine takes 1286 ms with KV-cache and tiling, so PyTorch is about 1.7x faster. Before the decode-path tiling fix it was about 3x faster.
 
-This gap is expected. PyTorch's CPU backend uses Intel's oneDNN/MKL-DNN, which are well-tuned production math libraries. It also avoids the repeated buffer allocations this engine does on every call. The goal here was to learn and apply the techniques from scratch (cache locality, vectorization, multithreading, KV-cache) and to measure each one against the version before it, not to match production libraries.
+The remaining gap comes from PyTorch's CPU backend (oneDNN/MKL-DNN), which uses heavily tuned kernels, and from buffer allocations this engine repeats on every call. Each technique here (cache locality, vectorization, multithreading, KV-cache) was implemented from scratch and measured against the version before it.
 
 ## Architecture
 
 ```
-token ids → embed (token + position embeddings)
-          → 12x [ layer_norm → attention → +residual → layer_norm → mlp → +residual ]
-          → layer_norm
-          → logits (projection, weight-tied to the embedding matrix)
+prompt text                                          (python/chat.py)
+  → tokenizer → token ids
+
+  C++ engine, one forward pass:
+  token ids → embed (token + position embeddings)
+            → 12x transformer block
+            → layer_norm
+            → logits (one score per vocabulary token, weight-tied to the embedding matrix)
+
+  → pick next token (greedy, or top-k sampling with temperature)
+  → append it to the sequence and repeat until enough tokens are generated
+
+token ids → decode → generated text                  (python/chat.py)
+```
+
+Each transformer block:
+
+```
+x → layer_norm → attention → + x (residual)
+  → layer_norm → mlp       → + x (residual)
+
+attention: linear (Q, K, V) → per head: Q·K scores → causal softmax → blend V
+           → join the 12 heads → linear
+mlp:       linear (768→3072) → gelu → linear (3072→768)
 ```
 
 Key design choices:
 
 - **Custom binary weight format.** The C++ side can read it with the standard library alone, with no parsing library or framework. The layout is documented in `save_tensors` in `dump_reference.py`.
-- **Flat `std::vector<float>` tensors, no tensor class.** Indexing is done by hand in row-major order (`data[row * cols + col]`). This keeps the memory layout visible, which the tiling and SIMD work depends on.
-- **Tied output weights.** GPT-2 reuses the token embedding matrix for the final logits projection, so there is no separate output matrix.
-
-Weight matrices are stored as `(out_features, in_features)`, the same as PyTorch's `nn.Linear`, so every linear layer computes `y = x @ W^T + b`.
+- **Flat `std::vector<float>` tensors, no tensor class.** Indexing is done by hand in row-major order (`data[row * cols + col]`). This keeps the memory layout visible, which the tiling and SIMD work depends on. Weight matrices are stored as `(out_features, in_features)`, the same as PyTorch's `nn.Linear`, so every linear layer computes `y = x @ W^T + b`.
 
 ## Implementation details
 
@@ -58,7 +75,7 @@ Blocks 2-11 first failed a fixed tolerance check because activations grow into t
 
 The naive `matmul` reads the weight matrix with a large stride. The MLP's `768x3072` matrix is 9.4 MB, much bigger than the CPU cache, so most reads go to RAM. Splitting the loops into small `TILE x TILE` blocks keeps each block in cache while it is used. Output matched the naive version exactly.
 
-`linear()` got the same change, with a smaller gain (about 1.9-2.3x). `TILE=16` was fastest across repeated runs. A cache-size estimate predicted 32, and I couldn't find out why because WSL2 doesn't expose hardware performance counters.
+`linear()` got the same change, with a smaller gain (about 1.9-2.3x). `TILE=16` was fastest across repeated runs, although a cache-size estimate had predicted 32. WSL2 doesn't expose hardware performance counters, so the cause wasn't measured.
 
 ### Stage 3: SIMD
 
@@ -75,7 +92,7 @@ Rerunning the whole sequence for every new token is wasteful. The KV-cache store
 `python/chat.py` is a small demo that tokenizes a prompt, runs the C++ `generate` binary, and decodes the result. Two decoding issues showed up while using it:
 
 - **Repetition loops.** Greedy decoding often falls into loops. `pick_next_token()` now blocks any token that would repeat an n-gram already generated. This is still deterministic.
-- **Same output every run.** `sample_next_token()` adds top-k (40) temperature sampling, so chat output varies between runs like a real chatbot. The values 40 and 0.8 are typical defaults, not tuned. `generate()` still defaults to temperature 0, so it stays deterministic and still matches HuggingFace exactly. `chat.py` defaults to 0.8.
+- **Same output every run.** `sample_next_token()` adds top-k (40) temperature sampling, so chat output varies between runs like a real chatbot. 40 and 0.8 are common defaults. `generate()` still defaults to temperature 0, so it stays deterministic and still matches HuggingFace exactly. `chat.py` defaults to 0.8.
 
 ### Stage 5: multithreading
 
@@ -100,12 +117,8 @@ cmake --build build
 # performance (isolated matmul/linear benchmarks, naive vs tiled vs SIMD)
 ./build/bench_matmul
 
-# the demo: type a prompt, get generated text back.
-# This uses a separate, small venv (setup_chat_venv.sh) instead of python/venv,
-# because chat.py only needs the tokenizer, not torch. Running it from a venv on
-# the native Linux filesystem instead of the Windows-mounted drive this project
-# lives on cuts startup from ~90s to ~9s (WSL is slow at opening the thousands
-# of small files a large package import needs)
+# demo: prompt in, generated text out
+# uses a small venv on the native Linux filesystem (tokenizer only, no torch), which cuts startup from ~90s to ~9s on WSL
 cd python && bash setup_chat_venv.sh
 ~/chat_demo_venv/bin/python chat.py "Once upon a time" --num-new 20
 # --temperature 0 for the deterministic version instead (matches PyTorch exactly)

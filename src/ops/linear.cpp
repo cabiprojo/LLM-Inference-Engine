@@ -18,12 +18,6 @@ void linear(const float* x, const float* W, const float* b,
     }
 }
 
-// same tiling idea as matmul_tiled, applied to linear()'s x @ W^T + b.
-// unlike matmul, both x and W are already contiguously accessed here -- but the
-// full W matrix (e.g. 9.4 MB for the mlp c_fc weight) still doesn't fit in
-// cache, so it still gets evicted and re-fetched from RAM once per row of x
-// without tiling. this fixes that the same way: work on one small chunk of
-// W at a time, fully, before moving to the next chunk.
 void linear_tiled(const float* x, const float* W, const float* b,
                    float* out, int seq_len, int in_features, int out_features, int TILE) {
     // start each output at its bias, then accumulate x @ W^T contributions across k0 chunks
@@ -76,10 +70,6 @@ void linear_threaded(const float* x, const float* W, const float* b,
     for (auto& t : threads) t.join();
 }
 
-// dispatches to linear(), linear_tiled(), or linear_threaded() depending on
-// use_tiled/use_threaded -- lets attention()/transformer_block() share one
-// code path for all three variants. use_threaded implies tiled internally
-// (linear_threaded calls linear_tiled per thread), so it takes priority.
 void call_linear(bool use_tiled, bool use_threaded, const float* x, const float* W, const float* b,
                   float* out, int seq_len, int in_features, int out_features) {
     if (use_threaded) {

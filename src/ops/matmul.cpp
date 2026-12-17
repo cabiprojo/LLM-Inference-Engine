@@ -17,9 +17,6 @@ void matmul(const float* A, const float* B, float* C, int M, int K, int N) {
     }
 }
 
-// same computation as matmul(), reordered into TILE x TILE blocks so a chunk
-// of A, B, and C stay resident in cache while they're being reused, instead
-// of re-fetching from RAM for every single output element
 void matmul_tiled(const float* A, const float* B, float* C, int M, int K, int N, int TILE) {
     for (int idx = 0; idx < M * N; ++idx) C[idx] = 0.0f;
 
@@ -44,9 +41,6 @@ void matmul_tiled(const float* A, const float* B, float* C, int M, int K, int N,
     }
 }
 
-// same result as matmul_tiled, but the inner loop is vectorized across j
-// (8 output columns at once) instead of k, since B[k*N+j] is contiguous in j
-// but strided in k -- SIMD wants the contiguous direction
 void matmul_simd(const float* A, const float* B, float* C, int M, int K, int N, int TILE) {
     for (int idx = 0; idx < M * N; ++idx) C[idx] = 0.0f;
 
@@ -97,8 +91,7 @@ void matmul_threaded(const float* A, const float* B, float* C, int M, int K, int
         int row_end = std::min(row_start + rows_per_thread, M);
         if (row_start >= row_end) break;  // more threads than rows
 
-        // each thread computes rows [row_start, row_end) of C -- a disjoint
-        // slice, so no two threads ever touch the same memory
+        // each thread computes its own rows of C, so no two threads write the same memory
         threads.emplace_back([=]() {
             matmul_simd(A + row_start * K, B, C + row_start * N,
                         row_end - row_start, K, N, TILE);
