@@ -134,33 +134,29 @@ void transformer_block_decode(float* x_new, const std::unordered_map<std::string
 // ops/generate.cpp: next-token selection and the generation loops
 // ---------------------------------------------------------------------------
 
-// like argmax(), but never picks a token that would repeat an n-gram already in ids
-// (greedy decoding otherwise loops). still deterministic. ngram_size <= 0 is plain argmax()
+// like argmax(), but skips tokens that would repeat an n-gram already in ids
+// ngram_size <= 0 turns this off
 int pick_next_token(const float* logits, int vocab_size,
                      const std::vector<int>& ids, int ngram_size);
 
-// samples a next token instead of taking the top one, so output varies between runs
-// only the top_k most likely tokens are considered, weighted by softmax(logits / temperature)
-// uses the same n-gram repeat block as pick_next_token()
-// rng is passed in so the caller seeds it once per generation, not per token
+// picks randomly among the top_k most likely tokens, weighted by their probability
+// higher temperature = more random, same n-gram skipping as pick_next_token()
 int sample_next_token(const float* logits, int vocab_size, const std::vector<int>& ids,
                        int ngram_size, float temperature, int top_k, std::mt19937& rng);
 
-// greedy generation with no KV-cache: reruns the full forward pass every step
-// (correct but slow, used as the reference matching HuggingFace and the benchmark baseline)
+// generates num_new_tokens tokens, reruns the full forward pass each step (slow baseline, no KV-cache)
+// returns prompt_ids followed by the new ids
 // n_embd, n_head, n_layer, eps: model config (768, 12, 12, 1e-5 for GPT-2 small)
-// returns prompt_ids followed by num_new_tokens generated ids
-// no_repeat_ngram_size: 0 = off (pure greedy), > 0 blocks repeated n-grams
-// temperature: 0 = pure greedy (deterministic), > 0 samples from the top_k tokens
+// no_repeat_ngram_size: 0 = off, > 0 blocks repeated n-grams
+// temperature: 0 = always the top token (deterministic), > 0 = sample from the top_k tokens
 std::vector<int> generate(const std::vector<int>& prompt_ids,
                            const std::unordered_map<std::string, Tensor>& weights,
                            int n_embd, int n_head, int n_layer, float eps,
                            int num_new_tokens, bool use_tiled = false, bool use_threaded = false,
                            int no_repeat_ngram_size = 0, float temperature = 0.0f, int top_k = 40);
 
-// same output as generate(), but KV-cached: the prompt is processed once (prefill),
-// then each new token only computes its own Q/K/V. speed-only change, used by the demo.
-// use_threaded only speeds up prefill, since decode is a single row
+// same output and parameters as generate(), but uses the KV-cache so it's much faster
+// use_threaded only speeds up the prompt pass, since decode is a single row
 std::vector<int> generate_cached(const std::vector<int>& prompt_ids,
                                   const std::unordered_map<std::string, Tensor>& weights,
                                   int n_embd, int n_head, int n_layer, float eps,

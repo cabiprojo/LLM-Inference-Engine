@@ -1,15 +1,13 @@
 """
-Typeable demo for the C++ engine: encodes a text prompt with GPT-2's real
-tokenizer, calls the C++ generate binary to do the actual inference and
-generation, decodes the result back to text.
+Demo for the C++ engine: tokenizes a text prompt with GPT-2's tokenizer,
+runs the C++ generate binary, and decodes the result back to text.
 
-Tokenization/detokenization happens here, in Python -- the C++ side never
-sees text, only token ids, and does zero ML-framework work at inference time.
+Tokenizing happens here in Python. The C++ side only sees token ids.
 
 Usage:
     python3 chat.py "Once upon a time" --num-new 20
-    python3 chat.py "Once upon a time" --num-new 20 --temperature 0.8   # varies each run
-    python3 chat.py "Once upon a time" --num-new 20 --temperature 0    # deterministic (default)
+    python3 chat.py "Once upon a time" --num-new 20 --temperature 0.8   # varies each run (default)
+    python3 chat.py "Once upon a time" --num-new 20 --temperature 0     # deterministic
 """
 import argparse
 import os
@@ -17,14 +15,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-# skip the network "check for updates" call on every run -- the tokenizer
-# files are already cached locally from dump_reference.py, no need to phone
-# home just to load them. this is what was causing the slow startup.
+# the tokenizer files are already cached from dump_reference.py, so skip the
+# network check (it slowed startup)
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-# this venv is deliberately torch-free (chat.py only ever uses the
-# tokenizer, never the actual model) -- silence transformers' notice about
-# that, it's expected, not a problem
+# this venv has no torch, since only the tokenizer is used, so hide transformers' notice about it
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 
 from transformers import GPT2Tokenizer
