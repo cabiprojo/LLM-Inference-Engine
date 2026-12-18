@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <thread>
 #include <vector>
+#include <immintrin.h>
 
 void linear(const float* x, const float* W, const float* b,
             float* out, int seq_len, int in_features, int out_features) {
@@ -17,6 +18,17 @@ void linear(const float* x, const float* W, const float* b,
         }
     }
 }
+
+// adds up the 8 floats inside one AVX2 register into a single float
+static inline float hsum256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);        // lower 4 floats
+    __m128 hi = _mm256_extractf128_ps(v, 1);      // upper 4 floats
+    __m128 s = _mm_add_ps(lo, hi);                // 4 partial sums
+    s = _mm_hadd_ps(s, s);                        // 2 partial sums
+    s = _mm_hadd_ps(s, s);                        // 1 total
+    return _mm_cvtss_f32(s);
+}
+
 
 void linear_tiled(const float* x, const float* W, const float* b,
                    float* out, int seq_len, int in_features, int out_features, int TILE) {
@@ -36,9 +48,18 @@ void linear_tiled(const float* x, const float* W, const float* b,
 
                 for (int i = i0; i < i_max; ++i) {
                     for (int j = j0; j < j_max; ++j) {
-                        float sum = out[i * out_features + j];
-                        for (int k = k0; k < k_max; ++k) {
-                            sum += x[i * in_features + k] * W[j * in_features + k];
+                        const float* xr = x + i * in_features;
+                        const float* wr = W + j * in_features;
+
+                        __m256 acc = _mm256_setzero_ps();
+                        int k = k0;
+                        for (; k + 8 <= k_max; k += 8) {                 // 8 multiply-adds per iteration
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(xr + k),
+                                                _mm256_loadu_ps(wr + k), acc);
+                        }
+                        float sum = out[i * out_features + j] + hsum256(acc);
+                        for (; k < k_max; ++k) {                         // leftover elements, if any
+                            sum += xr[k] * wr[k];
                         }
                         out[i * out_features + j] = sum;
                     }

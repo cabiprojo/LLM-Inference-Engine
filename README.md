@@ -10,7 +10,7 @@ The project was built in five stages. Each stage was checked against the real mo
 
 1. **Correct forward pass.** Embeddings, layer norm, multi-head causal self-attention, MLP, the 12 transformer blocks, and the final projection to logits. Checked against PyTorch's output at every checkpoint.
 2. **Cache-aware tiling.** Reordered the matrix multiplication loops so data is reused while it is still in the CPU cache, instead of being fetched from RAM again and again.
-3. **SIMD vectorization.** Wrote AVX2 code for the one function that needed it, after checking what the compiler already vectorized on its own.
+3. **SIMD vectorization.** Wrote AVX2 code where it helped, after checking what the compiler already vectorized on its own: first a `matmul_simd` kernel, then the same idea inside `linear_tiled`, which is the path the model runs.
 4. **KV-cache and generation loop.** Added greedy decoding so the model can generate text. Then cached each token's attention keys and values (K/V), so new tokens don't recompute the whole sequence.
 5. **Multithreading.** Split the matrix multiplications across CPU threads, on top of the tiling and SIMD work. Output rows are independent, so no locks are needed.
 
@@ -20,10 +20,10 @@ The project was built in five stages. Each stage was checked against the real mo
 |---|---|---|---|
 | `matmul`, isolated (M=64, K=768, N=3072) | 921-1327 ms | 87 ms tiled, 25 ms tiled+SIMD, 4-5 ms tiled+SIMD+threaded | ~15x, ~37-53x, ~200-300x |
 | `linear`, one block (real weight shapes) | 308-448 ms | 161-195 ms tiled, 47-155 ms threaded | ~1.9-2.3x, then more with threading |
-| Full 12-block forward pass, real engine | 3201-5601 ms | 1850-2459 ms tiled, 587 ms threaded | ~2.28x tiled, ~5.5x threaded |
+| Full 12-block forward pass, real engine | 3880-5300 ms (median ~4455) | ~1284 ms tiled+SIMD, ~358 ms threaded (median of 5 runs; range 318-444) | ~3.5x tiled+SIMD, ~12x threaded (8.8-14.3x per run) |
 | Generation, 20 new tokens | 20663-18868 ms | 1899 ms KV-cache only, 1286 ms KV-cache+tiled decode | ~9.9x, then ~14.7x |
 
-The forward pass and generation rows are the most representative. They were timed on the real binary, and every path was checked for correct output before its speed was trusted. The `matmul` and `linear` rows come from isolated benchmarks.
+The forward pass and generation rows are the most representative. The forward-pass row was re-measured after AVX2 was added to `linear_tiled` (5 runs, same session, so the naive and optimized times are comparable). Before that change it was 1850-2459 ms tiled and 587 ms threaded (~5.5x). Timings on this machine vary by about 15% from run to run under WSL2. They were timed on the real binary, and every path was checked for correct output before its speed was trusted. The `matmul` and `linear` rows come from isolated benchmarks.
 
 **Comparison with PyTorch.** The same 20-token generation in PyTorch on CPU (`python/benchmark_pytorch.py`, single-threaded, same prompt) takes about 751 ms. This engine takes 1286 ms with KV-cache and tiling, so PyTorch is about 1.7x faster. Before the decode-path tiling fix it was about 3x faster.
 
@@ -79,7 +79,7 @@ The naive `matmul` reads the weight matrix with a large stride. The MLP's `768x3
 
 ### Stage 3: SIMD
 
-GCC's vectorization report showed the compiler already vectorizes `linear()`'s inner loop to full 8-wide AVX2, so I left it alone. Hand-written intrinsics there would add complexity and reduce portability for no gain. `matmul`'s inner loop is still limited by the strided `B` reads even after tiling, and the compiler only gave it 4-wide SSE.
+GCC's vectorization report showed the compiler already vectorizes `linear()`'s inner loop to full 8-wide AVX2, so I first left it alone. That report was for the untiled `linear()`, though. The model runs `linear_tiled` / `linear_threaded`, and when I hand-vectorized the `k` loop there (8-wide `_mm256_fmadd_ps` plus a horizontal sum, with a scalar loop for leftovers) the tiled forward pass got about 2x faster (2267 -> 1145 ms) and the threaded one about 1.4x (652 -> 472 ms in the same-session before/after run). The gain is smaller with threads because the weights streamed from RAM start to limit speed. Decode gained nothing (1286 -> 1333 ms, within noise): it processes one row at a time and is limited by memory bandwidth. I did not investigate why the compiler's version of the tiled loop was slower. `matmul`'s inner loop is still limited by the strided `B` reads even after tiling, and the compiler only gave it 4-wide SSE.
 
 Instead of forcing that strided loop to vectorize, `matmul_simd` vectorizes a different loop: for a fixed `i` and `k`, `B[k*N+j]` is contiguous across `j`, so it computes 8 output columns at once with AVX2 intrinsics. Results stayed within normal float32 rounding of `matmul`. It is about 8x faster than tiling alone, and about 139x faster than the original naive `matmul`.
 
@@ -96,7 +96,7 @@ Rerunning the whole sequence for every new token is wasteful. The KV-cache store
 
 ### Stage 5: multithreading
 
-Output rows of a matrix multiply don't depend on each other, so `matmul_threaded` and `linear_threaded` split the rows across `std::thread`s, with no locks. `std::thread` keeps the project standard-library-only, with no OpenMP or threading library. A full forward pass takes 3201 ms naive, 1850 ms tiled and 587 ms threaded, about 5.5x faster than naive overall.
+Output rows of a matrix multiply don't depend on each other, so `matmul_threaded` and `linear_threaded` split the rows across `std::thread`s, with no locks. `std::thread` keeps the project standard-library-only, with no OpenMP or threading library. With SIMD in `linear_tiled`, a full forward pass takes a median of ~4455 ms naive, ~1284 ms tiled and ~358 ms threaded (5 runs), about 12x faster than naive overall.
 
 ## Build and run
 
